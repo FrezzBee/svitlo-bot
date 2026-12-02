@@ -1,28 +1,36 @@
 """
-Telegram-бот із графіком відключень (ГПВ) «Волиньобленерго».
+Telegram-бот із графіками відключень (ГПВ) «Волиньобленерго» та «Рівнеобленерго».
 
-Запускається за розкладом у GitHub Actions (приблизно раз на 10 хвилин). Кожен запуск:
-  1. обробляє повідомлення й натискання кнопок, які надійшли боту з минулого запуску
-     (вибір черги, запит графіка);
-  2. бере з офіційного архіву «Волиньобленерго» графіки на сьогодні й завтра
-     і розпізнає з картинки години відключень;
+Запускається в GitHub Actions (приблизно раз на 5 хвилин) або постійно на сервері (--loop).
+Кожен запуск:
+  1. обробляє повідомлення й кнопки, які надійшли боту (вибір області й черги, запит графіка);
+  2. бере графіки на сьогодні й завтра:
+       • Волинь — з офіційного архіву «Волиньобленерго» (картинка, години розпізнаються);
+       • Рівненщина — з таблиці на сайті «Рівнеобленерго»;
   3. кожному користувачу, у якого змінився графік його черги (або з'явився графік
-     на новий день), надсилає картинку й години без світла.
+     на новий день), надсилає години без світла.
 
 Налаштування (GitHub → Settings → Secrets and variables → Actions):
   TELEGRAM_BOT_TOKEN  (secret)   токен від @BotFather
-  TELEGRAM_CHAT_ID    (secret)   chat id тих, кому можна користуватися ботом
-                                 (кілька — через кому, напр. для родини)
-  QUEUE               (variable) необов'язково: черга за замовчуванням, напр. 3.2
-                                 (тепер її можна обрати прямо в боті)
-  NOTIFY_ALL          (variable) "true" — писати про будь-яку нову редакцію графіка,
-                                 навіть якщо для вашої черги нічого не змінилось
+  TELEGRAM_CHAT_ID    (secret)   chat id тих, кому можна користуватися ботом (через кому).
+                                 Якщо PUBLIC=true — необов'язково.
+  PUBLIC              (variable) "true" — ботом може користуватися будь-хто, хто напише /start
+  MAX_USERS           (variable) необов'язково: максимум користувачів (типово 100)
+  QUEUE               (variable) необов'язково: черга Волині за замовчуванням для TELEGRAM_CHAT_ID
+  NOTIFY_ALL          (variable) "true" — писати про будь-яку нову редакцію графіка
+
+Файл стану (state.json) зашифровано ключем, похідним від токена бота, тож chat id
+користувачів у публічному репозиторії ніхто не прочитає.
 """
 
+import base64
+import hashlib
 import io
 import json
 import os
+import re
 import sys
+from html.parser import HTMLParser
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -53,6 +61,23 @@ def log(*args):
     print(*args, flush=True)
 
 
+def http(method, url, attempts=4, **kw):
+    """Запит із повторними спробами: мережа, Telegram чи сайт обленерго іноді коротко збоять."""
+    import time
+    for i in range(attempts):
+        try:
+            r = requests.request(method, url, **kw)
+            if r.status_code < 500 and r.status_code != 429:
+                return r
+            log(f"Сервер відповів {r.status_code}, спроба {i + 1}/{attempts}")
+        except (requests.ConnectionError, requests.Timeout) as e:
+            log(f"Мережева помилка ({type(e).__name__}), спроба {i + 1}/{attempts}")
+            if i == attempts - 1:
+                raise
+        time.sleep(3 * (i + 1))
+    return r
+
+
 # ---------------------------------------------------------------- дані з API
 
 def fetch_revisions(day_from, day_to):
@@ -61,7 +86,8 @@ def fetch_revisions(day_from, day_to):
     before = (day_to + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00")
     items = []
     for page in range(1, 6):
-        r = requests.get(
+        r = http(
+            "GET",
             f"{API}/api/archive_gpv_graphs",
             params={"page": page, "dateGraph[after]": after, "dateGraph[before]": before},
             headers=HEADERS,
@@ -245,40 +271,238 @@ def intervals(slots):
     return out
 
 
+def hours_of(intervals_list):
+    """["06:00–08:00", "22:00–24:00"] → 4.0"""
+    total = 0
+    for iv in intervals_list:
+        a, b = iv.split("–")
+        ma = int(a[:2]) * 60 + int(a[3:])
+        mb = int(b[:2]) * 60 + int(b[3:])
+        if mb <= ma:
+            mb += 24 * 60
+        total += mb - ma
+    return total / 60
+
+
+# ============================================================ Волиньобленерго
+
+def volyn_update(store, today):
+    """
+    Оновлює store {дата: info} для Волині. Повертає (дні з графіком, функція png(day)).
+    info = {"rev", "created", "queues": {q: [інтервали]} | None, "parser"}
+    """
+    days = {today, today + timedelta(days=1)}
+    items = fetch_revisions(today, today + timedelta(days=1))
+    log(f"Волинь: отримано редакцій графіка: {len(items)}")
+    latest = latest_per_day(items, days)
+    images = {}
+
+    def png_for(day):
+        if day not in images:
+            images[day] = http("GET", image_url(latest[day]), headers=HEADERS, timeout=60).content
+        return images[day]
+
+    for day in sorted(latest):
+        item, key = latest[day], day.isoformat()
+        rev = str(item.get("id") or item.get("@id") or item.get("dateCreate"))
+        info = store.get(key, {})
+        if info.get("rev") != rev or (info.get("queues") is None and info.get("parser") != PARSER_VERSION):
+            parsed = parse_image(png_for(day))
+            queues = {q: intervals(parsed[q]) for q in SUBQUEUES} if parsed else None
+            store[key] = {"rev": rev, "queues": queues, "parser": PARSER_VERSION,
+                          "created": parse_dt(item.get("dateCreate") or item["dateGraph"]).isoformat()}
+            log(f"Волинь {key}: нова редакція {rev}, години {'прочитано' if queues else 'НЕ прочитано'}")
+    return sorted(latest), png_for
+
+
+# ============================================================ Рівнеобленерго
+
+RIVNE_URL = "https://www.roe.vsei.ua/disconnections/"
+TIME_RANGE = re.compile(r"(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})")
+DATE_RE = re.compile(r"(\d{2})\.(\d{2})\.(\d{4})")
+UPDATED_RE = re.compile(r"Оновлено:?\s*(\d{2}\.\d{2}\.\d{4})\s+(\d{1,2}:\d{2})")
+
+
+class _TableParser(HTMLParser):
+    """Збирає всі рядки всіх таблиць як списки текстів клітинок."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows, self._row, self._cell = [], None, None
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+        elif tag in ("br", "p", "div", "li") and self._cell is not None:
+            self._cell.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None and self._row is not None:
+            self._row.append("".join(self._cell).strip())
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
+
+    def handle_data(self, data):
+        self.text.append(data)
+        if self._cell is not None:
+            self._cell.append(data)
+
+
+def parse_rivne_html(html):
+    """
+    → ({дата: {q: [інтервали] | None}}, час оновлення | None)
+    None для черги означає «Очікується» (графік ще не опубліковано).
+    """
+    p = _TableParser()
+    p.feed(html)
+
+    def as_date(cell):
+        mt = DATE_RE.search(cell) if len(cell) < 40 else None
+        if not mt:
+            return None
+        d, m, y = mt.groups()
+        try:
+            return datetime(int(y), int(m), int(d)).date()
+        except ValueError:
+            return None
+
+    def cell_intervals(cell):
+        if "очіку" in cell.lower():
+            return None
+        return [f"{int(h1):02d}:{m1}–{int(h2):02d}:{m2}".replace("–00:00", "–24:00")
+                for h1, m1, h2, m2 in TIME_RANGE.findall(cell)]
+
+    result = {}
+    # Звичайний вигляд: рядок = дата, далі 12 клітинок 1.1 … 6.2
+    for row in p.rows:
+        date_idx = next((i for i, c in enumerate(row) if as_date(c)), None)
+        if date_idx is None or len(row) - date_idx - 1 < 12:
+            continue
+        day = as_date(row[date_idx])
+        result[day] = {q: cell_intervals(c) for q, c in zip(SUBQUEUES, row[date_idx + 1:date_idx + 13])}
+
+    # Запасний варіант: таблиця «перевернута» (рядок = підчерга, стовпці = дати)
+    if not result:
+        header = next((r for r in p.rows if sum(1 for c in r if as_date(c)) >= 1), None)
+        if header:
+            dates = [as_date(c) for c in header if as_date(c)]
+            for row in p.rows:
+                q = row[0].strip() if row else ""
+                if q in SUBQUEUES and len(row) - 1 >= len(dates):
+                    for day, cell in zip(dates, row[-len(dates):]):
+                        result.setdefault(day, {})[q] = cell_intervals(cell)
+            result = {d: v for d, v in result.items() if len(v) == 12}
+    updated = None
+    mu = UPDATED_RE.search(" ".join(p.text))
+    if mu:
+        try:
+            updated = datetime.strptime(f"{mu.group(1)} {mu.group(2)}", "%d.%m.%Y %H:%M").replace(tzinfo=KYIV)
+        except ValueError:
+            pass
+    return result, updated
+
+
+def rivne_update(store, today):
+    """Оновлює store {дата: info} для Рівненщини. Повертає (дні з графіком, None)."""
+    r = http("GET", RIVNE_URL, timeout=30, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "uk-UA,uk;q=0.9",
+    })
+    r.raise_for_status()
+    r.encoding = r.apparent_encoding if not r.encoding or r.encoding.lower() == "iso-8859-1" else r.encoding
+    table, updated = parse_rivne_html(r.text)
+    log(f"Рівне: у таблиці днів: {len(table)}")
+    days = []
+    for day in (today, today + timedelta(days=1)):
+        queues = table.get(day)
+        if not queues or all(v is None for v in queues.values()):
+            continue  # графіка на цей день ще немає
+        rev = hashlib.sha1(json.dumps(queues, sort_keys=True).encode()).hexdigest()[:12]
+        key = day.isoformat()
+        if store.get(key, {}).get("rev") != rev:
+            store[key] = {"rev": rev, "queues": queues,
+                          "created": (updated or datetime.now(KYIV)).isoformat()}
+            log(f"Рівне {key}: нова редакція {rev}")
+        days.append(day)
+    return days, None
+
+
+REGIONS = {
+    "volyn": {
+        "name": "Волинь",
+        "full": "«Волиньобленерго»",
+        "lookup": LOOKUP_URL,
+        "update": volyn_update,
+    },
+    "rivne": {
+        "name": "Рівненщина",
+        "full": "«Рівнеобленерго»",
+        "lookup": RIVNE_URL,
+        "update": rivne_update,
+    },
+}
+
 
 # ---------------------------------------------------------------- Telegram
 
 class Telegram:
     def __init__(self, token):
         self.base = f"https://api.telegram.org/bot{token}/"
+        self.last_status = None
 
     def call(self, method, files=None, quiet=False, **data):
         payload = {k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v)
                    for k, v in data.items() if v is not None}
-        r = requests.post(self.base + method, data=payload, files=files, timeout=60)
+        try:
+            r = http("POST", self.base + method, data=payload, files=files, timeout=60)
+        except requests.RequestException as e:
+            log(f"Telegram {method}: не вдалося з'єднатися ({e!r})")
+            if not quiet:
+                raise
+            return None
+        self.last_status = r.status_code
         if not r.ok:
-            log(f"Telegram {method} помилка:", r.status_code, r.text)
+            log(f"Telegram {method} помилка:", r.status_code, r.text[:200])
             if not quiet:
                 r.raise_for_status()
             return None
         return r.json().get("result")
 
     def send(self, chat_id, text, markup=None):
-        return self.call("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+        return self.call("sendMessage", quiet=True, chat_id=chat_id, text=text, parse_mode="HTML",
                          reply_markup=markup, disable_web_page_preview="true")
 
     def photo(self, chat_id, png, caption):
-        return self.call("sendPhoto", chat_id=chat_id, caption=caption, parse_mode="HTML",
+        return self.call("sendPhoto", quiet=True, chat_id=chat_id, caption=caption, parse_mode="HTML",
                          files={"photo": ("gpv.png", png, "image/png")})
 
 
+BTN_GRAPH = "📅 Графік"
+BTN_QUEUE = "⚙️ Моя черга"
 MAIN_KEYBOARD = {
-    "keyboard": [[{"text": "📅 Графік"}, {"text": "⚙️ Моя черга"}]],
+    "keyboard": [[{"text": BTN_GRAPH}, {"text": BTN_QUEUE}]],
     "resize_keyboard": True,
     "is_persistent": True,
 }
-BTN_GRAPH = "📅 Графік"
-BTN_QUEUE = "⚙️ Моя черга"
+
+
+def region_keyboard(current):
+    return {"inline_keyboard": [
+        [{"text": ("✅ " if rid == current else "") + r["name"], "callback_data": f"r:{rid}"}]
+        for rid, r in REGIONS.items()
+    ]}
+
+
+def region_prompt():
+    return "📍 <b>Оберіть свою область</b>"
 
 
 def queue_keyboard(selected):
@@ -288,38 +512,41 @@ def queue_keyboard(selected):
         if len(row) == 4:
             rows.append(row)
             row = []
-    rows.append([{"text": "💾 Готово", "callback_data": "done"}])
+    rows.append([{"text": "⬅️ Область", "callback_data": "regions"},
+                 {"text": "💾 Готово", "callback_data": "done"}])
     return {"inline_keyboard": rows}
 
 
-def queue_prompt(selected):
-    chosen = ", ".join(selected) if selected else "ще не обрано"
+def queue_prompt(chat):
+    reg = REGIONS[chat["region"]]
+    chosen = ", ".join(chat["queues"]) if chat["queues"] else "ще не обрано"
     return (
-        "⚙️ <b>Оберіть свою підчергу</b> (можна кілька), потім натисніть «Готово».\n"
+        f"⚙️ <b>{reg['name']}: оберіть свою підчергу</b> (можна кілька), потім натисніть «Готово».\n"
         f"Зараз: <b>{chosen}</b>\n\n"
-        f'Не знаєте свою підчергу? <a href="{LOOKUP_URL}">Перевірте за адресою</a>.'
+        f'Не знаєте свою підчергу? <a href="{reg["lookup"]}">Перевірте на сайті {reg["full"]}</a>.'
     )
 
 
 HELLO = (
-    "👋 Привіт! Я надсилатиму графік відключень «Волиньобленерго» для вашої черги: "
-    "щойно з'явиться графік на новий день або зміняться години.\n\n"
-    "📅 <b>Графік</b> — показати графік на сьогодні й завтра\n"
-    "⚙️ <b>Моя черга</b> — обрати чергу"
+    "👋 Привіт! Я надсилаю графіки відключень світла для Волині та Рівненщини: "
+    "щойно з'явиться графік на новий день або зміняться години для вашої черги.\n\n"
+    "📅 <b>Графік</b> — графік на сьогодні й завтра\n"
+    "⚙️ <b>Моя черга</b> — обрати область і чергу\n"
+    "/stop — більше не надсилати сповіщення"
 )
-DELAY_NOTE = (
-    "\n\n⏳ Я працюю на GitHub Actions і перевіряю повідомлення приблизно раз на 10 хвилин, "
-    "тож відповідаю не миттєво."
-)
+DELAY_NOTE = "\n\n⏳ Я перевіряю повідомлення раз на кілька хвилин, тож відповідаю не миттєво."
 LOOP_MODE = False
 
 
-def handle_updates(tg, state, allowed, default_queues, poll_timeout=0):
+def new_chat():
+    return {"region": None, "queues": [], "sent": {}}
+
+
+def handle_updates(tg, state, access, poll_timeout=0):
     """Обробляє повідомлення й кнопки. Повертає {chat_id: True} — кому надіслати графік."""
-    chats = state.setdefault("chats", {})
-    requests_graph = {}
-    offset = state.get("tg_offset")
-    updates = tg.call("getUpdates", quiet=True, offset=offset, timeout=poll_timeout,
+    chats = state["chats"]
+    asked = {}
+    updates = tg.call("getUpdates", quiet=True, offset=state.get("tg_offset"), timeout=poll_timeout,
                       allowed_updates=["message", "callback_query"]) or []
     if updates or not poll_timeout:
         log(f"Нових повідомлень боту: {len(updates)}")
@@ -328,185 +555,269 @@ def handle_updates(tg, state, allowed, default_queues, poll_timeout=0):
         state["tg_offset"] = upd["update_id"] + 1
         msg = upd.get("message")
         cb = upd.get("callback_query")
-        chat_id = str((msg or (cb or {}).get("message") or {}).get("chat", {}).get("id", ""))
-        if not chat_id:
+        src = msg or (cb or {}).get("message") or {}
+        chat_id = str(src.get("chat", {}).get("id", ""))
+        if not chat_id or src.get("chat", {}).get("type", "private") != "private":
             continue
-        if chat_id not in allowed:
-            if msg:
-                tg.send(chat_id, "🔒 Це приватний бот.")
-            elif cb:
-                tg.call("answerCallbackQuery", quiet=True, callback_query_id=cb["id"])
-            continue
-
-        chat = chats.setdefault(chat_id, {"queues": list(default_queues), "sent": {}})
-
         if cb:
             tg.call("answerCallbackQuery", quiet=True, callback_query_id=cb["id"])
-            data = cb.get("data", "")
-            mid = cb["message"]["message_id"]
-            if data.startswith("q:") and data[2:] in SUBQUEUES:
-                q = data[2:]
-                chat["queues"] = sorted(set(chat["queues"]) ^ {q}, key=SUBQUEUES.index)
-                tg.call("editMessageText", quiet=True, chat_id=chat_id, message_id=mid,
-                        text=queue_prompt(chat["queues"]), parse_mode="HTML",
-                        disable_web_page_preview="true",
-                        reply_markup=queue_keyboard(chat["queues"]))
-            elif data == "done":
-                chosen = ", ".join(chat["queues"]) or "нічого"
-                tg.call("editMessageText", quiet=True, chat_id=chat_id, message_id=mid,
-                        text=f"💾 Збережено. Ваша черга: <b>{chosen}</b>", parse_mode="HTML")
-                if chat["queues"]:
-                    chat["sent"] = {}
-                    requests_graph[chat_id] = True
+
+        if chat_id not in chats:
+            if not access.allows(chat_id):
+                if msg:
+                    tg.send(chat_id, "🔒 Це приватний бот.")
+                continue
+            if access.full(len(chats)):
+                if msg:
+                    tg.send(chat_id, "😔 Вибачте, бот зараз не приймає нових користувачів.")
+                continue
+        text = ((msg or {}).get("text") or "").strip()
+        if text.startswith("/stop"):
+            chats.pop(chat_id, None)
+            tg.send(chat_id, "🔕 Готово, сповіщень більше не буде. Щоб повернутися, напишіть /start.",
+                    {"remove_keyboard": True})
             continue
 
-        text = (msg.get("text") or "").strip()
+        chat = chats.setdefault(chat_id, new_chat())
+
+        if cb:
+            data = cb.get("data", "")
+            mid = cb["message"]["message_id"]
+
+            def edit(text_, markup=None):
+                tg.call("editMessageText", quiet=True, chat_id=chat_id, message_id=mid, text=text_,
+                        parse_mode="HTML", disable_web_page_preview="true", reply_markup=markup)
+
+            if data.startswith("r:") and data[2:] in REGIONS:
+                if chat["region"] != data[2:]:
+                    chat.update(region=data[2:], queues=[], sent={})
+                edit(queue_prompt(chat), queue_keyboard(chat["queues"]))
+            elif data == "regions":
+                edit(region_prompt(), region_keyboard(chat["region"]))
+            elif data.startswith("q:") and data[2:] in SUBQUEUES and chat["region"]:
+                chat["queues"] = sorted(set(chat["queues"]) ^ {data[2:]}, key=SUBQUEUES.index)
+                edit(queue_prompt(chat), queue_keyboard(chat["queues"]))
+            elif data == "done" and chat["region"]:
+                chosen = ", ".join(chat["queues"]) or "нічого"
+                edit(f"💾 Збережено. {REGIONS[chat['region']]['name']}, черга: <b>{chosen}</b>")
+                if chat["queues"]:
+                    chat["sent"] = {}
+                    asked[chat_id] = True
+            continue
+
         if text.startswith("/start"):
             tg.send(chat_id, HELLO + ("" if LOOP_MODE else DELAY_NOTE), MAIN_KEYBOARD)
-            if not chat["queues"]:
-                tg.send(chat_id, queue_prompt(chat["queues"]), queue_keyboard(chat["queues"]))
+            if not chat["region"]:
+                tg.send(chat_id, region_prompt(), region_keyboard(None))
+            elif not chat["queues"]:
+                tg.send(chat_id, queue_prompt(chat), queue_keyboard(chat["queues"]))
         elif text in (BTN_QUEUE, "/queue", "/cherga"):
-            tg.send(chat_id, queue_prompt(chat["queues"]), queue_keyboard(chat["queues"]))
+            tg.send(chat_id, region_prompt(), region_keyboard(chat["region"]))
         elif text in (BTN_GRAPH, "/graph", "/grafik"):
-            if chat["queues"]:
-                requests_graph[chat_id] = True
+            if chat["region"] and chat["queues"]:
+                asked[chat_id] = True
+            elif chat["region"]:
+                tg.send(chat_id, queue_prompt(chat), queue_keyboard(chat["queues"]))
             else:
-                tg.send(chat_id, queue_prompt(chat["queues"]), queue_keyboard(chat["queues"]))
-        elif all(p.strip() in SUBQUEUES for p in text.replace(" ", ",").split(",") if p.strip()) and text:
-            chat["queues"] = sorted({p.strip() for p in text.replace(" ", ",").split(",") if p.strip()},
-                                    key=SUBQUEUES.index)
-            tg.send(chat_id, f"💾 Збережено. Ваша черга: <b>{', '.join(chat['queues'])}</b>", MAIN_KEYBOARD)
+                tg.send(chat_id, region_prompt(), region_keyboard(None))
+        elif text and all(p in SUBQUEUES for p in text.replace(" ", ",").split(",") if p):
+            if not chat["region"]:
+                tg.send(chat_id, region_prompt(), region_keyboard(None))
+                continue
+            chat["queues"] = sorted({p for p in text.replace(" ", ",").split(",") if p}, key=SUBQUEUES.index)
+            tg.send(chat_id, f"💾 Збережено. {REGIONS[chat['region']]['name']}, черга: "
+                             f"<b>{', '.join(chat['queues'])}</b>", MAIN_KEYBOARD)
             chat["sent"] = {}
-            requests_graph[chat_id] = True
+            asked[chat_id] = True
         else:
             tg.send(chat_id, "Натисніть кнопку внизу або напишіть номер підчерги, напр. <b>3.2</b>.",
                     MAIN_KEYBOARD)
-    return requests_graph
+    return asked
 
 
 # -------------------------------------------------------------------- main
 
-def build_caption(day, today, created, queues, grid, old_mine, first):
+def build_text(region, day, today, info, queues, old_mine, first):
     day_word = "сьогодні" if day == today else "завтра"
+    reg = REGIONS[region]
     lines = [
         f"⚡ <b>{'Графік' if first else 'Оновлено графік'} на {day_word}, {day:%d.%m}</b>",
-        f"Редакція від {created:%H:%M %d.%m}",
+        f"{reg['name']} · редакція від {datetime.fromisoformat(info['created']):%H:%M %d.%m}",
         "",
     ]
-    if grid is None:
+    if info["queues"] is None:
         lines.append("Не вдалося автоматично прочитати години — дивіться картинку.")
         return "\n".join(lines)
     for q in queues:
-        slots = [c == "1" for c in grid[q]]
-        hrs = intervals(slots)
-        if hrs:
-            lines.append(f"🔴 Черга <b>{q}</b>: {', '.join(hrs)}  (≈{sum(slots) / 2:g} год без світла)")
+        hrs = info["queues"].get(q)
+        if hrs is None:
+            lines.append(f"⏳ Черга <b>{q}</b>: графік очікується")
+        elif hrs:
+            lines.append(f"🔴 Черга <b>{q}</b>: {', '.join(hrs)}  (≈{hours_of(hrs):g} год без світла)")
         else:
             lines.append(f"🟢 Черга <b>{q}</b>: відключень немає")
         if old_mine is not None and q in old_mine and old_mine[q] != hrs:
-            lines.append(f"   було: {', '.join(old_mine[q]) if old_mine[q] else 'без відключень'}")
+            old = old_mine[q]
+            lines.append(f"   було: {', '.join(old) if old else ('очікувався' if old is None else 'без відключень')}")
     return "\n".join(lines)
+
+
+class Access:
+    def __init__(self, allowed, public, max_users):
+        self.allowed, self.public, self.max_users = allowed, public, max_users
+
+    def allows(self, chat_id):
+        return self.public or chat_id in self.allowed
+
+    def full(self, n):
+        return self.public and n >= self.max_users
+
+
+def env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "так")
 
 
 def setup():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     allowed = {c.strip() for c in os.environ.get("TELEGRAM_CHAT_ID", "").split(",") if c.strip()}
-    default_queues = [q.strip() for q in os.environ.get("QUEUE", "").split(",")
-                      if q.strip() in SUBQUEUES]
-    notify_all = os.environ.get("NOTIFY_ALL", "").strip().lower() in ("1", "true", "yes", "так")
-    if not token or not allowed:
-        sys.exit("Не задано TELEGRAM_BOT_TOKEN або TELEGRAM_CHAT_ID (див. README).")
+    public = env_flag("PUBLIC")
+    try:
+        max_users = int(os.environ.get("MAX_USERS") or 100)
+    except ValueError:
+        max_users = 100
+    default_queues = [q.strip() for q in os.environ.get("QUEUE", "").split(",") if q.strip() in SUBQUEUES]
+    if not token or not (allowed or public):
+        sys.exit("Не задано TELEGRAM_BOT_TOKEN, або не задано ні TELEGRAM_CHAT_ID, ні PUBLIC=true (див. README).")
 
     tg = Telegram(token)
-    state = json.loads(STATE_FILE.read_text("utf-8")) if STATE_FILE.exists() else {}
-    if "days" not in state:  # старий формат файлу стану
-        state = {"days": {}, "chats": {}}
+    state = load_state(token)
 
-    if state.get("commands_v") != 1:
+    if state.get("commands_v") != 2:
         tg.call("setMyCommands", quiet=True, commands=[
             {"command": "graph", "description": "Графік на сьогодні й завтра"},
-            {"command": "queue", "description": "Обрати чергу"},
+            {"command": "queue", "description": "Обрати область і чергу"},
+            {"command": "stop", "description": "Не надсилати сповіщення"},
         ])
-        state["commands_v"] = 1
+        state["commands_v"] = 2
 
+    if not public:  # у приватному режимі лишаємо тільки дозволених
+        state["chats"] = {k: v for k, v in state["chats"].items() if k in allowed}
     for cid in allowed:
-        state["chats"].setdefault(cid, {"queues": list(default_queues), "sent": {}})
+        if cid not in state["chats"] and default_queues:
+            state["chats"][cid] = {"region": "volyn", "queues": list(default_queues), "sent": {}}
 
-    return tg, state, allowed, default_queues, notify_all
+    return tg, state, Access(allowed, public, max_users), env_flag("NOTIFY_ALL")
 
 
-def check_and_notify(tg, state, allowed, notify_all, asked):
-    # ---- графіки
+def check_and_notify(tg, state, notify_all, asked):
     today = datetime.now(KYIV).date()
-    days = {today, today + timedelta(days=1)}
-    items = fetch_revisions(today, today + timedelta(days=1))
-    log(f"Отримано редакцій графіка: {len(items)}")
-    latest = latest_per_day(items, days)
+    used = {c["region"] for c in state["chats"].values() if c.get("region") and c.get("queues")}
+    blocked = set()
 
-    images = {}
-
-    def png_for(day):
-        if day not in images:
-            url = image_url(latest[day])
-            images[day] = requests.get(url, headers=HEADERS, timeout=60).content
-        return images[day]
-
-    for day in sorted(latest):
-        item, key = latest[day], day.isoformat()
-        rev = str(item.get("id") or item.get("@id") or item.get("dateCreate"))
-        info = state["days"].get(key, {})
-        if info.get("rev") != rev or (info.get("grid") is None and info.get("parser") != PARSER_VERSION):
-            parsed = parse_image(png_for(day))
-            grid = {q: "".join("1" if x else "0" for x in parsed[q]) for q in SUBQUEUES} if parsed else None
-            info = {"rev": rev, "grid": grid, "parser": PARSER_VERSION,
-                    "created": parse_dt(item.get("dateCreate") or item["dateGraph"]).isoformat()}
-            state["days"][key] = info
-            log(f"{key}: нова редакція {rev}, години {'прочитано' if grid else 'НЕ прочитано'}")
-
-    # ---- розсилка
-    for cid, chat in state["chats"].items():
-        if cid not in allowed or not chat.get("queues"):
+    for region in REGIONS:
+        if region not in used:
             continue
-        for day in sorted(latest):
-            key = day.isoformat()
-            info = state["days"][key]
-            grid = info["grid"]
-            sent = chat["sent"].get(key)
-            mine = {q: intervals([c == "1" for c in grid[q]]) for q in chat["queues"]} if grid else None
-            changed = (sent is None
-                       or (grid is not None and mine != sent.get("mine"))
-                       or (grid is None and info["rev"] != sent.get("rev"))
-                       or (notify_all and info["rev"] != sent.get("rev")))
-            if not (changed or asked.get(cid)):
-                continue
-            first = sent is None or asked.get(cid)
-            caption = build_caption(day, today, datetime.fromisoformat(info["created"]), chat["queues"],
-                                    grid, None if first else sent.get("mine"), first)
-            tg.photo(cid, png_for(day), caption)
-            chat["sent"][key] = {"rev": info["rev"], "mine": mine}
-            log(f"{key}: надіслано в чат …{cid[-3:]}")
-        if asked.get(cid) and not latest:
-            tg.send(cid, "Графіків на сьогодні й завтра поки немає. Щойно з'являться — надішлю.")
+        store = state["days"].setdefault(region, {})
+        try:
+            days, png_for = REGIONS[region]["update"](store, today)
+        except Exception as e:  # одна область не має ламати іншу
+            log(f"{REGIONS[region]['name']}: не вдалося отримати графік ({e!r})")
+            continue
 
-    # ---- прибирання старих днів
+        for cid, chat in state["chats"].items():
+            if chat.get("region") != region or not chat.get("queues"):
+                continue
+            for day in days:
+                info = store[day.isoformat()]
+                skey = f"{region}:{day.isoformat()}"
+                sent = chat["sent"].get(skey)
+                mine = {q: info["queues"].get(q) for q in chat["queues"]} if info["queues"] else None
+                changed = (sent is None
+                           or (mine is not None and mine != sent.get("mine"))
+                           or (mine is None and info["rev"] != sent.get("rev"))
+                           or (notify_all and info["rev"] != sent.get("rev")))
+                if not (changed or asked.get(cid)):
+                    continue
+                first = sent is None or bool(asked.get(cid))
+                text = build_text(region, day, today, info, chat["queues"],
+                                  None if first else sent.get("mine"), first)
+                ok = tg.photo(cid, png_for(day), text) if png_for else tg.send(cid, text, MAIN_KEYBOARD)
+                if ok is None:
+                    log(f"Не вдалося надіслати в чат …{cid[-3:]}")
+                    if tg.last_status == 403:  # користувач заблокував бота
+                        blocked.add(cid)
+                        break
+                    continue
+                chat["sent"][skey] = {"rev": info["rev"], "mine": mine}
+                log(f"{skey}: надіслано в чат …{cid[-3:]}")
+            if asked.get(cid) and not days:
+                tg.send(cid, "Графіків на сьогодні й завтра поки немає. Щойно з'являться — надішлю.")
+
+    for cid in blocked:
+        state["chats"].pop(cid, None)
+        log(f"Чат …{cid[-3:]} заблокував бота — видалено")
+
+    # прибирання старих днів
     keep = (today - timedelta(days=1)).isoformat()
-    state["days"] = {k: v for k, v in state["days"].items() if k >= keep}
+    for region, store in state["days"].items():
+        state["days"][region] = {k: v for k, v in store.items() if k >= keep}
     for chat in state["chats"].values():
-        chat["sent"] = {k: v for k, v in chat["sent"].items() if k >= keep}
+        chat["sent"] = {k: v for k, v in chat["sent"].items() if k.split(":")[-1] >= keep}
+
+
+# ------------------------------------------------------------- файл стану
+
+def _fernet(token):
+    from cryptography.fernet import Fernet
+    key = base64.urlsafe_b64encode(hashlib.sha256(b"svitlo-state:" + token.encode()).digest())
+    return Fernet(key)
+
+
+_TOKEN = None
+
+
+def load_state(token):
+    global _TOKEN
+    _TOKEN = token
+    state = {}
+    if STATE_FILE.exists():
+        raw = STATE_FILE.read_text("utf-8").strip()
+        try:
+            state = json.loads(raw) if raw.startswith("{") else json.loads(_fernet(token).decrypt(raw.encode()))
+        except Exception as e:
+            log(f"Не вдалося прочитати файл стану ({type(e).__name__}) — починаю з чистого аркуша")
+            state = {}
+    return migrate(state)
+
+
+def migrate(state):
+    if state.get("v") == 3:
+        return state
+    new = {"v": 3, "days": {}, "chats": {}, "tg_offset": state.get("tg_offset"),
+           "commands_v": state.get("commands_v")}
+    for cid, chat in (state.get("chats") or {}).items():  # стан попередньої версії (лише Волинь)
+        new["chats"][cid] = {
+            "region": "volyn" if chat.get("queues") else None,
+            "queues": chat.get("queues", []),
+            "sent": {f"volyn:{k}": v for k, v in (chat.get("sent") or {}).items()},
+        }
+    return new
 
 
 def save_state(state):
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()
     tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), "utf-8")
+    tmp.write_text(_fernet(_TOKEN).encrypt(data).decode() + "\n", "utf-8")
     tmp.replace(STATE_FILE)
 
 
 def main():
     """Один запуск — для GitHub Actions."""
-    tg, state, allowed, default_queues, notify_all = setup()
-    asked = handle_updates(tg, state, allowed, default_queues)
-    check_and_notify(tg, state, allowed, notify_all, asked)
+    tg, state, access, notify_all = setup()
+    asked = handle_updates(tg, state, access)
+    save_state(state)  # кнопки вже оброблено — не обробляти їх вдруге, якщо далі буде збій
+    check_and_notify(tg, state, notify_all, asked)
     save_state(state)
 
 
@@ -515,14 +826,14 @@ def main_loop(check_every=300):
     import time
     global LOOP_MODE
     LOOP_MODE = True
-    tg, state, allowed, default_queues, notify_all = setup()
+    tg, state, access, notify_all = setup()
     log("Бот запущено в постійному режимі")
     last_check = 0.0
     while True:
         try:
-            asked = handle_updates(tg, state, allowed, default_queues, poll_timeout=50)
+            asked = handle_updates(tg, state, access, poll_timeout=50)
             if asked or time.time() - last_check >= check_every:
-                check_and_notify(tg, state, allowed, notify_all, asked)
+                check_and_notify(tg, state, notify_all, asked)
                 last_check = time.time()
             save_state(state)
         except KeyboardInterrupt:
