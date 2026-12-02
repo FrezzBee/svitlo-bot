@@ -494,15 +494,28 @@ MAIN_KEYBOARD = {
 }
 
 
-def region_keyboard(current):
-    return {"inline_keyboard": [
-        [{"text": ("✅ " if rid == current else "") + r["name"], "callback_data": f"r:{rid}"}]
-        for rid, r in REGIONS.items()
-    ]}
+def subs_summary(chat):
+    """«Волинь: 3.2 · Рівненщина: 1.1» або «нічого не обрано»."""
+    parts = [f"{REGIONS[r]['name']}: <b>{', '.join(q)}</b>" for r, q in chat["subs"].items() if q]
+    return " · ".join(parts) if parts else "нічого не обрано"
 
 
-def region_prompt():
-    return "📍 <b>Оберіть свою область</b>"
+def region_keyboard(chat):
+    rows = []
+    for rid, r in REGIONS.items():
+        qs = chat["subs"].get(rid)
+        label = f"✅ {r['name']} — {', '.join(qs)}" if qs else f"{r['name']} — не стежу"
+        rows.append([{"text": label, "callback_data": f"r:{rid}"}])
+    rows.append([{"text": "💾 Готово", "callback_data": "done"}])
+    return {"inline_keyboard": rows}
+
+
+def region_prompt(chat):
+    return (
+        "📍 <b>Оберіть область</b>, щоб налаштувати черги. Можна стежити за однією областю "
+        "або за обома — тоді приходитимуть обидва графіки.\n\n"
+        f"Зараз: {subs_summary(chat)}"
+    )
 
 
 def queue_keyboard(selected):
@@ -512,16 +525,17 @@ def queue_keyboard(selected):
         if len(row) == 4:
             rows.append(row)
             row = []
-    rows.append([{"text": "⬅️ Область", "callback_data": "regions"},
+    rows.append([{"text": "⬅️ Області", "callback_data": "regions"},
                  {"text": "💾 Готово", "callback_data": "done"}])
     return {"inline_keyboard": rows}
 
 
-def queue_prompt(chat):
-    reg = REGIONS[chat["region"]]
-    chosen = ", ".join(chat["queues"]) if chat["queues"] else "ще не обрано"
+def queue_prompt(region, selected):
+    reg = REGIONS[region]
+    chosen = ", ".join(selected) if selected else "не стежу"
     return (
-        f"⚙️ <b>{reg['name']}: оберіть свою підчергу</b> (можна кілька), потім натисніть «Готово».\n"
+        f"⚙️ <b>{reg['name']}: оберіть підчергу</b> (можна кілька). Щоб не стежити за цією областю, "
+        "зніміть усі позначки.\n"
         f"Зараз: <b>{chosen}</b>\n\n"
         f'Не знаєте свою підчергу? <a href="{reg["lookup"]}">Перевірте на сайті {reg["full"]}</a>.'
     )
@@ -531,7 +545,7 @@ HELLO = (
     "👋 Привіт! Я надсилаю графіки відключень світла для Волині та Рівненщини: "
     "щойно з'явиться графік на новий день або зміняться години для вашої черги.\n\n"
     "📅 <b>Графік</b> — графік на сьогодні й завтра\n"
-    "⚙️ <b>Моя черга</b> — обрати область і чергу\n"
+    "⚙️ <b>Моя черга</b> — обрати область і чергу (можна обидві області)\n"
     "/stop — більше не надсилати сповіщення"
 )
 DELAY_NOTE = "\n\n⏳ Я перевіряю повідомлення раз на кілька хвилин, тож відповідаю не миттєво."
@@ -539,7 +553,7 @@ LOOP_MODE = False
 
 
 def new_chat():
-    return {"region": None, "queues": [], "sent": {}}
+    return {"subs": {}, "edit": None, "sent": {}}
 
 
 def handle_updates(tg, state, access, poll_timeout=0):
@@ -589,44 +603,48 @@ def handle_updates(tg, state, access, poll_timeout=0):
                         parse_mode="HTML", disable_web_page_preview="true", reply_markup=markup)
 
             if data.startswith("r:") and data[2:] in REGIONS:
-                if chat["region"] != data[2:]:
-                    chat.update(region=data[2:], queues=[], sent={})
-                edit(queue_prompt(chat), queue_keyboard(chat["queues"]))
+                chat["edit"] = data[2:]
+                edit(queue_prompt(chat["edit"], chat["subs"].get(chat["edit"], [])),
+                     queue_keyboard(chat["subs"].get(chat["edit"], [])))
             elif data == "regions":
-                edit(region_prompt(), region_keyboard(chat["region"]))
-            elif data.startswith("q:") and data[2:] in SUBQUEUES and chat["region"]:
-                chat["queues"] = sorted(set(chat["queues"]) ^ {data[2:]}, key=SUBQUEUES.index)
-                edit(queue_prompt(chat), queue_keyboard(chat["queues"]))
-            elif data == "done" and chat["region"]:
-                chosen = ", ".join(chat["queues"]) or "нічого"
-                edit(f"💾 Збережено. {REGIONS[chat['region']]['name']}, черга: <b>{chosen}</b>")
-                if chat["queues"]:
+                edit(region_prompt(chat), region_keyboard(chat))
+            elif data.startswith("q:") and data[2:] in SUBQUEUES and chat.get("edit") in REGIONS:
+                reg = chat["edit"]
+                qs = sorted(set(chat["subs"].get(reg, [])) ^ {data[2:]}, key=SUBQUEUES.index)
+                if qs:
+                    chat["subs"][reg] = qs
+                else:
+                    chat["subs"].pop(reg, None)
+                edit(queue_prompt(reg, qs), queue_keyboard(qs))
+            elif data == "done":
+                chat["edit"] = None
+                edit(f"💾 Збережено. {subs_summary(chat)}")
+                if chat["subs"]:
                     chat["sent"] = {}
                     asked[chat_id] = True
             continue
 
         if text.startswith("/start"):
             tg.send(chat_id, HELLO + ("" if LOOP_MODE else DELAY_NOTE), MAIN_KEYBOARD)
-            if not chat["region"]:
-                tg.send(chat_id, region_prompt(), region_keyboard(None))
-            elif not chat["queues"]:
-                tg.send(chat_id, queue_prompt(chat), queue_keyboard(chat["queues"]))
+            if not chat["subs"]:
+                tg.send(chat_id, region_prompt(chat), region_keyboard(chat))
         elif text in (BTN_QUEUE, "/queue", "/cherga"):
-            tg.send(chat_id, region_prompt(), region_keyboard(chat["region"]))
+            tg.send(chat_id, region_prompt(chat), region_keyboard(chat))
         elif text in (BTN_GRAPH, "/graph", "/grafik"):
-            if chat["region"] and chat["queues"]:
+            if chat["subs"]:
                 asked[chat_id] = True
-            elif chat["region"]:
-                tg.send(chat_id, queue_prompt(chat), queue_keyboard(chat["queues"]))
             else:
-                tg.send(chat_id, region_prompt(), region_keyboard(None))
+                tg.send(chat_id, region_prompt(chat), region_keyboard(chat))
         elif text and all(p in SUBQUEUES for p in text.replace(" ", ",").split(",") if p):
-            if not chat["region"]:
-                tg.send(chat_id, region_prompt(), region_keyboard(None))
+            # Номер, написаний текстом, — для області, яку зараз налаштовують,
+            # або для єдиної обраної. Інакше просимо обрати область кнопкою.
+            reg = chat.get("edit") or (next(iter(chat["subs"])) if len(chat["subs"]) == 1 else None)
+            if reg not in REGIONS:
+                tg.send(chat_id, region_prompt(chat), region_keyboard(chat))
                 continue
-            chat["queues"] = sorted({p for p in text.replace(" ", ",").split(",") if p}, key=SUBQUEUES.index)
-            tg.send(chat_id, f"💾 Збережено. {REGIONS[chat['region']]['name']}, черга: "
-                             f"<b>{', '.join(chat['queues'])}</b>", MAIN_KEYBOARD)
+            chat["subs"][reg] = sorted({p for p in text.replace(" ", ",").split(",") if p},
+                                       key=SUBQUEUES.index)
+            tg.send(chat_id, f"💾 Збережено. {subs_summary(chat)}", MAIN_KEYBOARD)
             chat["sent"] = {}
             asked[chat_id] = True
         else:
@@ -704,14 +722,14 @@ def setup():
         state["chats"] = {k: v for k, v in state["chats"].items() if k in allowed}
     for cid in allowed:
         if cid not in state["chats"] and default_queues:
-            state["chats"][cid] = {"region": "volyn", "queues": list(default_queues), "sent": {}}
+            state["chats"][cid] = {"subs": {"volyn": list(default_queues)}, "edit": None, "sent": {}}
 
     return tg, state, Access(allowed, public, max_users), env_flag("NOTIFY_ALL")
 
 
 def check_and_notify(tg, state, notify_all, asked):
     today = datetime.now(KYIV).date()
-    used = {c["region"] for c in state["chats"].values() if c.get("region") and c.get("queues")}
+    used = {r for c in state["chats"].values() for r, q in c["subs"].items() if q}
     blocked = set()
 
     for region in REGIONS:
@@ -725,13 +743,14 @@ def check_and_notify(tg, state, notify_all, asked):
             continue
 
         for cid, chat in state["chats"].items():
-            if chat.get("region") != region or not chat.get("queues"):
+            queues = chat["subs"].get(region)
+            if not queues:
                 continue
             for day in days:
                 info = store[day.isoformat()]
                 skey = f"{region}:{day.isoformat()}"
                 sent = chat["sent"].get(skey)
-                mine = {q: info["queues"].get(q) for q in chat["queues"]} if info["queues"] else None
+                mine = {q: info["queues"].get(q) for q in queues} if info["queues"] else None
                 changed = (sent is None
                            or (mine is not None and mine != sent.get("mine"))
                            or (mine is None and info["rev"] != sent.get("rev"))
@@ -739,7 +758,7 @@ def check_and_notify(tg, state, notify_all, asked):
                 if not (changed or asked.get(cid)):
                     continue
                 first = sent is None or bool(asked.get(cid))
-                text = build_text(region, day, today, info, chat["queues"],
+                text = build_text(region, day, today, info, queues,
                                   None if first else sent.get("mine"), first)
                 ok = tg.photo(cid, png_for(day), text) if png_for else tg.send(cid, text, MAIN_KEYBOARD)
                 if ok is None:
@@ -751,7 +770,8 @@ def check_and_notify(tg, state, notify_all, asked):
                 chat["sent"][skey] = {"rev": info["rev"], "mine": mine}
                 log(f"{skey}: надіслано в чат …{cid[-3:]}")
             if asked.get(cid) and not days:
-                tg.send(cid, "Графіків на сьогодні й завтра поки немає. Щойно з'являться — надішлю.")
+                tg.send(cid, f"{REGIONS[region]['name']}: графіків на сьогодні й завтра поки немає. "
+                             "Щойно з'являться — надішлю.")
 
     for cid in blocked:
         state["chats"].pop(cid, None)
@@ -791,14 +811,22 @@ def load_state(token):
 
 
 def migrate(state):
-    if state.get("v") == 3:
+    v = state.get("v")
+    if v == 4:
         return state
-    new = {"v": 3, "days": {}, "chats": {}, "tg_offset": state.get("tg_offset"),
+    if v == 3:  # одна область на користувача → окремі черги для кожної області
+        for chat in state.get("chats", {}).values():
+            region, queues = chat.pop("region", None), chat.pop("queues", [])
+            chat["subs"] = {region: queues} if region and queues else {}
+            chat["edit"] = None
+        state["v"] = 4
+        return state
+    new = {"v": 4, "days": {}, "chats": {}, "tg_offset": state.get("tg_offset"),
            "commands_v": state.get("commands_v")}
-    for cid, chat in (state.get("chats") or {}).items():  # стан попередньої версії (лише Волинь)
+    for cid, chat in (state.get("chats") or {}).items():  # стан найпершої версії (лише Волинь)
         new["chats"][cid] = {
-            "region": "volyn" if chat.get("queues") else None,
-            "queues": chat.get("queues", []),
+            "subs": {"volyn": chat["queues"]} if chat.get("queues") else {},
+            "edit": None,
             "sent": {f"volyn:{k}": v for k, v in (chat.get("sent") or {}).items()},
         }
     return new
