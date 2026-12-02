@@ -17,11 +17,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: main           # завжди найсвіжіший стан, а не той, що був на момент виклику
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -32,6 +32,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PUBLIC: ${{ vars.PUBLIC }}
+          MAX_USERS: ${{ vars.MAX_USERS }}
           QUEUE: ${{ vars.QUEUE }}
           NOTIFY_ALL: ${{ vars.NOTIFY_ALL }}
         run: python bot.py
