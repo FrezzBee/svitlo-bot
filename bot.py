@@ -437,13 +437,15 @@ def rivne_update(store, today):
 
 REGIONS = {
     "volyn": {
-        "name": "Волинь",
+        "name": "Волинська область",
+        "icon": "🔷",
         "full": "«Волиньобленерго»",
         "lookup": LOOKUP_URL,
         "update": volyn_update,
     },
     "rivne": {
-        "name": "Рівненщина",
+        "name": "Рівненська область",
+        "icon": "🔶",
         "full": "«Рівнеобленерго»",
         "lookup": RIVNE_URL,
         "update": rivne_update,
@@ -496,15 +498,16 @@ MAIN_KEYBOARD = {
 
 def subs_summary(chat):
     """«Волинь: 3.2 · Рівненщина: 1.1» або «нічого не обрано»."""
-    parts = [f"{REGIONS[r]['name']}: <b>{', '.join(q)}</b>" for r, q in chat["subs"].items() if q]
-    return " · ".join(parts) if parts else "нічого не обрано"
+    parts = [f"{REGIONS[r]['icon']} {REGIONS[r]['name']}: <b>{', '.join(q)}</b>"
+             for r, q in chat["subs"].items() if q]
+    return "\n" + "\n".join(parts) if parts else "нічого не обрано"
 
 
 def region_keyboard(chat):
     rows = []
     for rid, r in REGIONS.items():
         qs = chat["subs"].get(rid)
-        label = f"✅ {r['name']} — {', '.join(qs)}" if qs else f"{r['name']} — не стежу"
+        label = f"{r['icon']} {r['name']} — ✅ {', '.join(qs)}" if qs else f"{r['icon']} {r['name']} — не стежу"
         rows.append([{"text": label, "callback_data": f"r:{rid}"}])
     rows.append([{"text": "💾 Готово", "callback_data": "done"}])
     return {"inline_keyboard": rows}
@@ -534,7 +537,7 @@ def queue_prompt(region, selected):
     reg = REGIONS[region]
     chosen = ", ".join(selected) if selected else "не стежу"
     return (
-        f"⚙️ <b>{reg['name']}: оберіть підчергу</b> (можна кілька). Щоб не стежити за цією областю, "
+        f"{reg['icon']} <b>{reg['name']}: оберіть підчергу</b> (можна кілька). Щоб не стежити за цією областю, "
         "зніміть усі позначки.\n"
         f"Зараз: <b>{chosen}</b>\n\n"
         f'Не знаєте свою підчергу? <a href="{reg["lookup"]}">Перевірте на сайті {reg["full"]}</a>.'
@@ -659,8 +662,9 @@ def build_text(region, day, today, info, queues, old_mine, first):
     day_word = "сьогодні" if day == today else "завтра"
     reg = REGIONS[region]
     lines = [
+        f"{reg['icon']}{reg['icon']}{reg['icon']} <b>{reg['name'].upper()}</b>",
         f"⚡ <b>{'Графік' if first else 'Оновлено графік'} на {day_word}, {day:%d.%m}</b>",
-        f"{reg['name']} · редакція від {datetime.fromisoformat(info['created']):%H:%M %d.%m}",
+        f"Редакція від {datetime.fromisoformat(info['created']):%H:%M %d.%m}",
         "",
     ]
     if info["queues"] is None:
@@ -760,7 +764,11 @@ def check_and_notify(tg, state, notify_all, asked):
                 first = sent is None or bool(asked.get(cid))
                 text = build_text(region, day, today, info, queues,
                                   None if first else sent.get("mine"), first)
-                ok = tg.photo(cid, png_for(day), text) if png_for else tg.send(cid, text, MAIN_KEYBOARD)
+                # Картинку надсилаємо лише тоді, коли години не вдалося прочитати автоматично
+                if png_for and info["queues"] is None:
+                    ok = tg.photo(cid, png_for(day), text)
+                else:
+                    ok = tg.send(cid, text, MAIN_KEYBOARD)
                 if ok is None:
                     log(f"Не вдалося надіслати в чат …{cid[-3:]}")
                     if tg.last_status == 403:  # користувач заблокував бота
@@ -770,7 +778,7 @@ def check_and_notify(tg, state, notify_all, asked):
                 chat["sent"][skey] = {"rev": info["rev"], "mine": mine}
                 log(f"{skey}: надіслано в чат …{cid[-3:]}")
             if asked.get(cid) and not days:
-                tg.send(cid, f"{REGIONS[region]['name']}: графіків на сьогодні й завтра поки немає. "
+                tg.send(cid, f"{REGIONS[region]['icon']} {REGIONS[region]['name']}: графіків на сьогодні й завтра поки немає. "
                              "Щойно з'являться — надішлю.")
 
     for cid in blocked:
